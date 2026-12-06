@@ -155,7 +155,11 @@ When an off time comes, OmaPlex first checks that nobody is in the middle of
 something. If someone is watching, or Plex or the drives are busy with a long
 job, it waits and looks again every 5 minutes, and the panel says so. If
 things are still busy when the on time arrives, that night is skipped. A film
-left on pause doesn't keep the computer on.
+left on pause doesn't keep the computer on. If Plex is running but OmaPlex
+can't ask it who is watching, it waits too, rather than guess that nobody is.
+
+If you set a schedule with an earlier version, save it once more (open **Power
+schedule** and press Save) so the timer picks up this version.
 
 The panel shows the next switch-off and switch-on, and tells you if the
 computer didn't come back by itself last time.
@@ -282,6 +286,9 @@ Plex Media Server itself updates whenever you update Omarchy.
 - **Connect** reads your server's own sign-in key from Plex's settings (that's
   the one password prompt) and keeps it in `~/.config/omaplex/token`, a file
   only you can read. **Remove Plex** deletes it.
+- That key is only ever sent to Plex on this computer, and only after checking
+  that the program answering on Plex's port (32400) is the Plex service
+  itself. If anything else is answering there, nothing is sent.
 
 ## Troubleshooting
 

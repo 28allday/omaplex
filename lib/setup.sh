@@ -443,16 +443,23 @@ quiet_plex_scans() {
     note "periodically\" so Plex doesn't wake the drive on a timer."
     return 0
   fi
+  # The token is the Plex account's sign-in: send it only when the program
+  # listening on Plex's port is the Plex service itself.
+  if ! python3 -I "$HERE/schedule.py" listener; then
+    note "Plex isn't answering on its own port yet, so its scan settings were left alone."
+    note "In Plex, turn off Settings → Library → \"Scan my library periodically\"."
+    return 0
+  fi
   tokfile=$(mktemp)
   printf 'X-Plex-Token: %s\n' "$token" >"$tokfile"
-  prefs=$(curl -fsS --max-time 5 -H @"$tokfile" -H 'Accept: application/json' http://127.0.0.1:32400/:/prefs 2>/dev/null || true)
+  prefs=$(curl -fsS --noproxy '*' --max-time 5 -H @"$tokfile" -H 'Accept: application/json' http://127.0.0.1:32400/:/prefs 2>/dev/null || true)
   want=(ScheduledLibraryUpdatesEnabled=0 FSEventLibraryUpdatesEnabled=1 FSEventLibraryPartialScanEnabled=1)
   for key in "${want[@]}"; do
     value=${key#*=}
     key=${key%%=*}
     # Only touch settings this Plex version actually has.
     grep -Eq "\"id\": ?\"$key\"" <<<"$prefs" || continue
-    curl -fsS --max-time 5 -X PUT -H @"$tokfile" -o /dev/null "http://127.0.0.1:32400/:/prefs?$key=$value" &&
+    curl -fsS --noproxy '*' --max-time 5 -X PUT -H @"$tokfile" -o /dev/null "http://127.0.0.1:32400/:/prefs?$key=$value" &&
       changed=$((changed + 1))
   done
   rm -f "$tokfile"

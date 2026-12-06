@@ -6,7 +6,8 @@
 
 Talks to the local server only (127.0.0.1:32400). Every read is bounded and
 every request has a short timeout, so a wedged server can't hang the panel.
-The token is read from its file here and sent as a header, never as argv.
+The token is read from its file here and sent as a header, never as argv,
+and only to a listener that belongs to the Plex service (see schedule.py).
 """
 
 import json
@@ -14,14 +15,12 @@ import os
 import socket
 import subprocess
 import sys
-import urllib.error
-import urllib.request
+import http.client
 
 # python3 -I leaves this file's folder off the import path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import schedule  # noqa: E402
 
-BASE = "http://127.0.0.1:32400"
 SERVICE = "plexmediaserver.service"
 TIMEOUT = 3
 MAX_BODY = 2 * 1024 * 1024
@@ -45,15 +44,18 @@ def read_token(path):
     return token if token.replace("-", "").replace("_", "").isalnum() else ""
 
 
+class PlexStatus(Exception):
+    """Plex answered, but not with 200. A redirect counts: none is followed."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
 def request(path, token=""):
-    headers = {"Accept": "application/json", "X-Plex-Product": "OmaPlex"}
-    if token:
-        headers["X-Plex-Token"] = token
-    req = urllib.request.Request(BASE + path, headers=headers)
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        body = resp.read(MAX_BODY + 1)
-    if len(body) > MAX_BODY:
-        raise ValueError("response too large")
+    status, body = schedule.plex_request(path, token, TIMEOUT, MAX_BODY)
+    if status != 200:
+        raise PlexStatus(status)
     return json.loads(body.decode("utf-8", "replace")) if body.strip() else {}
 
 
@@ -192,7 +194,7 @@ def snapshot(token_path):
 
     try:
         identity = container(request("/identity"))
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, http.client.HTTPException, PlexStatus):
         # Running but not answering yet: Plex takes a few seconds after start.
         result["starting"] = True
         return result
@@ -213,12 +215,14 @@ def snapshot(token_path):
         result["sessions"] = [session_row(s) for s in sessions[:MAX_SESSIONS] if isinstance(s, dict)]
         libraries = container(request("/library/sections", token)).get("Directory") or []
         result["libraries"] = [library_row(d) for d in libraries[:MAX_LIBRARIES] if isinstance(d, dict)]
-    except urllib.error.HTTPError as err:
+    except PlexStatus as err:
         if err.code in (401, 403):
             result["error"] = "Plex no longer accepts the saved sign-in. Connect again."
         else:
             result["error"] = f"Plex answered with error {err.code}."
-    except (OSError, ValueError, urllib.error.URLError):
+    except schedule.NotPlex:
+        result["error"] = "Port 32400 isn't held by Plex, so the sign-in wasn't sent."
+    except (OSError, ValueError, http.client.HTTPException):
         result["error"] = "Couldn't read from Plex."
     return result
 
@@ -233,10 +237,13 @@ def scan(token_path, library_id):
         return 1
     try:
         request(f"/library/sections/{library_id}/refresh", token)
-    except urllib.error.HTTPError as err:
+    except PlexStatus as err:
         print(f"Plex answered with error {err.code}.", file=sys.stderr)
         return 1
-    except (OSError, ValueError, urllib.error.URLError):
+    except schedule.NotPlex:
+        print("Port 32400 isn't held by Plex, so the sign-in wasn't sent.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, http.client.HTTPException):
         print("Couldn't reach Plex.", file=sys.stderr)
         return 1
     print("Scanning")

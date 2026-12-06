@@ -5,6 +5,7 @@
                                 and how the last switch-off went
     schedule.py apply <7 days>  save a schedule and (re)start its timer (root)
     schedule.py run             switch off now if the schedule says so (root)
+    schedule.py listener        exit 0 if port 32400 here is held by Plex
 
 `apply` takes one word for each day, Monday first: "-" to stay on, or
 "HH:MM-HH:MM" for the off and on times. An off time before 06:00 belongs to
@@ -22,8 +23,9 @@ first "on" time after it switches off, the same day or the next.
 `apply` copies this file to /usr/local/lib/omaplex/omaplex-schedule, and a
 systemd timer runs that copy as root at each off time. `run` then:
 
-  * waits (checking every 5 minutes) while someone is watching something or a
-    long disk job is running, and gives up when the on time arrives;
+  * waits (checking every 5 minutes) while someone is watching something, a
+    long disk job is running, or Plex is running but can't be asked, and
+    gives up when the on time arrives;
   * sets the computer's clock alarm for the on time and powers off.
 
 The alarm is always given as an absolute moment (seconds since 1970), never
@@ -31,14 +33,14 @@ as a clock time, so summer and winter time changes can't shift it.
 """
 
 import datetime
+import http.client
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
 CONF = "/etc/omaplex/schedule.conf"
 ROOT_COPY = "/usr/local/lib/omaplex/omaplex-schedule"
@@ -51,7 +53,13 @@ LAST_FILE = STATE_DIR + "/last-off"
 TEST_FILE = STATE_DIR + "/wake-test"
 POSTPONED_FILE = "/run/omaplex/postponed"
 PREFS = "/var/lib/plex/Plex Media Server/Preferences.xml"
-SESSIONS_URL = "http://127.0.0.1:32400/status/sessions"
+PLEX_SERVICE = "plexmediaserver.service"
+PLEX_HOST = "127.0.0.1"
+PLEX_PORT = 32400
+# The kernel's own list of TCP sockets, with the account that owns each.
+PROC_TCP = ("/proc/net/tcp", "/proc/net/tcp6")
+MAX_PROC_TCP = 8 * 1024 * 1024
+MAX_PLEX_BODY = 2 * 1024 * 1024
 
 # Omarchy's own record of Passwordless Login (Setup > Security).
 PASSWORDLESS_STATE = "/var/lib/omarchy/passwordless-login"
@@ -273,23 +281,132 @@ def plex_token():
     return m.group(1) if m else ""
 
 
-def someone_watching():
-    headers = {"Accept": "application/json", "X-Plex-Product": "OmaPlex"}
-    token = plex_token()
-    if token:
-        headers["X-Plex-Token"] = token
+# ---------- talking to Plex ----------
+#
+# The sign-in token is as good as the Plex account's password, and anything on
+# this computer can listen on a port Plex isn't holding. So the token goes
+# only to a listener the Plex service's own account owns, on a connection that
+# is checked after it opens and before anything is sent, and an answer that
+# points somewhere else is never followed.
+
+class NotPlex(OSError):
+    """Port 32400 is answering, but it isn't the Plex service."""
+
+
+def plex_service():
+    """("running" | "stopped" | "unknown", the account the service runs as)."""
     try:
-        req = urllib.request.Request(SESSIONS_URL, headers=headers)
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", "replace"))
-    except (OSError, ValueError, urllib.error.URLError):
-        # Plex is stopped or not answering, so nobody is watching through it.
+        out = subprocess.run(
+            [SYSTEMCTL, "show", PLEX_SERVICE, "--property=LoadState,ActiveState,User"],
+            capture_output=True, text=True, timeout=5, check=False,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown", ""
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    active = props.get("ActiveState", "")
+    if props.get("LoadState") == "not-found" or active in ("inactive", "failed"):
+        return "stopped", ""
+    if active == "active":
+        return "running", props.get("User", "")
+    # Starting, stopping, or systemd didn't say.
+    return "unknown", ""
+
+
+def listener_owners(port=None):
+    """The accounts (uids) listening on a TCP port here, or None if unreadable."""
+    want = "%04X" % (PLEX_PORT if port is None else port)
+    owners = set()
+    for path in PROC_TCP:
+        try:
+            with open(path, "r", encoding="ascii", errors="replace") as fh:
+                text = fh.read(MAX_PROC_TCP + 1)
+        except FileNotFoundError:
+            continue  # no IPv6 on this computer
+        except OSError:
+            return None
+        if len(text) > MAX_PROC_TCP:
+            return None
+        for line in text.splitlines()[1:]:
+            f = line.split()
+            # sl local remote state tx:rx tr:when retrnsmt uid timeout inode ...
+            if len(f) < 10 or f[3] != "0A":  # 0A is LISTEN
+                continue
+            if f[1].rsplit(":", 1)[-1].upper() != want:
+                continue
+            if not f[7].isdigit():
+                return None
+            owners.add(int(f[7]))
+    return owners
+
+
+def listener_is_plex():
+    """Whether everything listening on Plex's port belongs to the Plex service."""
+    state, user = plex_service()
+    if state != "running":
         return False
-    items = (data.get("MediaContainer") or {}).get("Metadata") or []
+    try:
+        # A service with no User= runs as root.
+        uid = pwd.getpwnam(user).pw_uid if user else 0
+    except KeyError:
+        return False
+    owners = listener_owners()
+    # Every listener, not just one: a second program sharing the port could
+    # be handed the connection instead.
+    return owners == {uid}
+
+
+def plex_request(path, token="", timeout=5, limit=MAX_PLEX_BODY):
+    """GET a path from the Plex server on this computer: (status, body).
+
+    The token is sent only if the listener is Plex; otherwise NotPlex is
+    raised and nothing is sent. Redirects are not followed and no proxy is
+    used: the answer is whatever this one connection returns.
+    """
+    headers = {"Accept": "application/json", "X-Plex-Product": "OmaPlex"}
+    conn = http.client.HTTPConnection(PLEX_HOST, PLEX_PORT, timeout=timeout)
+    try:
+        conn.connect()
+        if token:
+            # Checked with the connection already open, so it is this
+            # listener that was looked at, not one that came along later.
+            if not listener_is_plex():
+                raise NotPlex("port %d is not held by Plex" % PLEX_PORT)
+            headers["X-Plex-Token"] = token
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read(limit + 1)
+        if len(body) > limit:
+            raise ValueError("response too large")
+        return resp.status, body
+    finally:
+        conn.close()
+
+
+def someone_watching():
+    """True or False, or None when Plex is running but can't be asked."""
+    state, _ = plex_service()
+    if state == "stopped":
+        # systemd says Plex isn't running, so nobody is watching through it.
+        return False
+    if state != "running":
+        return None
+    try:
+        status, body = plex_request("/status/sessions", plex_token())
+        if status != 200:
+            return None
+        data = json.loads(body.decode("utf-8", "replace"))
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    box = data.get("MediaContainer") if isinstance(data, dict) else None
+    if not isinstance(box, dict):
+        return None
+    items = box.get("Metadata") or []
+    if not isinstance(items, list):
+        return None
     for item in items:
-        player = item.get("Player") or {} if isinstance(item, dict) else {}
+        player = item.get("Player") if isinstance(item, dict) else None
         # A stream left on pause doesn't keep the computer on all night.
-        if player.get("state") in ("playing", "buffering"):
+        if isinstance(player, dict) and player.get("state") in ("playing", "buffering"):
             return True
     return False
 
@@ -316,8 +433,13 @@ def disk_job_running():
 
 
 def busy_reason():
-    if someone_watching():
+    watching = someone_watching()
+    if watching:
         return "someone is watching"
+    if watching is None:
+        # Not knowing isn't the same as nobody: stay on rather than cut a
+        # film off.
+        return "can't ask Plex whether anyone is watching"
     if disk_job_running():
         return "a disk job is running"
     return ""
@@ -458,6 +580,8 @@ def main(argv):
         return 0
     if len(argv) == 2 and argv[1] == "run":
         return run()
+    if len(argv) == 2 and argv[1] == "listener":
+        return 0 if listener_is_plex() else 1
     print(__doc__.strip(), file=sys.stderr)
     return 2
 
