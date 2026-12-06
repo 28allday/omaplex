@@ -49,6 +49,9 @@ ROOT_COPY = "/usr/local/lib/omaplex/omaplex-schedule"
 SERVICE_FILE = "/etc/systemd/system/omaplex-poweroff.service"
 TIMER_FILE = "/etc/systemd/system/omaplex-poweroff.timer"
 TIMER = "omaplex-poweroff.timer"
+SERVICE = "omaplex-poweroff.service"
+# How long a scheduler that is asked to stop gets to exit.
+STOP_WAIT_SECONDS = 20
 SYSTEMCTL = "/usr/bin/systemctl"
 STATE_DIR = "/var/lib/omaplex"
 LAST_FILE = STATE_DIR + "/last-off"
@@ -581,8 +584,50 @@ def remove_file(path):
         pass
 
 
+def stop_scheduler():
+    """Stop the timer and any scheduler it already started; True once both
+    are confirmed gone.
+
+    A scheduler can be in the middle of a run for hours, waiting for a film
+    to end. It is whatever version started it, so it must have exited before
+    the helper is replaced or the timer comes back.
+    """
+    systemctl("stop", TIMER)
+    systemctl("stop", SERVICE)
+    deadline = time.monotonic() + STOP_WAIT_SECONDS
+    while True:
+        if scheduler_stopped():
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    # It ignored the polite request: end it, then look once more.
+    systemctl("kill", "--signal=SIGKILL", SERVICE)
+    time.sleep(1)
+    return scheduler_stopped()
+
+
+def scheduler_stopped():
+    """Whether systemd reports the scheduler service with no process left."""
+    try:
+        out = subprocess.run(
+            [SYSTEMCTL, "show", SERVICE, "--property=ActiveState,MainPID"],
+            capture_output=True, text=True, timeout=5, check=False,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return props.get("ActiveState") in ("inactive", "failed") and props.get("MainPID", "") == "0"
+
+
 def install(lines):
-    """Write the schedule, this version of the helper, and its timer (root)."""
+    """Write the schedule, this version of the helper, and its timer (root).
+
+    Returns "" when done, or what went wrong. Nothing is replaced until the
+    timer and any running scheduler have stopped.
+    """
+    if not stop_scheduler():
+        return "the scheduler that is running now wouldn't stop, so nothing was changed"
     # The timer runs a copy only root can change, never the plugin folder's.
     with open(os.path.abspath(__file__), "r", encoding="utf-8") as fh:
         source = fh.read(1024 * 1024)
@@ -609,7 +654,17 @@ def install(lines):
         ["[Unit]", "Description=OmaPlex: power schedule", "", "[Timer]"]
         + [f"OnCalendar={SYSTEMD_DAYS[d]} *-*-* {clock(off)}:00" for d, off, _ in sorted(lines)]
         + ["AccuracySec=1s", "", "[Install]", "WantedBy=timers.target", ""]))
-    return not (systemctl("daemon-reload") or systemctl("enable", TIMER) or systemctl("restart", TIMER))
+    if systemctl("daemon-reload") or systemctl("enable", TIMER) or systemctl("restart", TIMER):
+        return "the timer wouldn't start"
+    # A switch-off that was due, or waiting, when the scheduler was stopped
+    # is handed to this version rather than lost for the night.
+    if current_window(lines_as_entries(lines), time.time()):
+        systemctl("start", "--no-block", SERVICE)
+    return ""
+
+
+def lines_as_entries(lines):
+    return [(d, off, on) for d, off, on in lines]
 
 
 def apply(words):
@@ -633,15 +688,20 @@ def apply(words):
         return 1
 
     if not lines:
-        systemctl("disable", "--now", TIMER)
+        stopped = stop_scheduler()
+        systemctl("disable", TIMER)
         for path in (TIMER_FILE, SERVICE_FILE, CONF):
             remove_file(path)
         systemctl("daemon-reload")
+        if not stopped:
+            print("The schedule is off, but the scheduler that was running wouldn't stop. Restart the computer.", file=sys.stderr)
+            return 1
         print("Schedule off")
         return 0
 
-    if not install(lines):
-        print("Saved, but the timer wouldn't start.", file=sys.stderr)
+    problem = install(lines)
+    if problem:
+        print(f"Not saved: {problem}.", file=sys.stderr)
         return 1
     print("Schedule saved")
     return 0
@@ -651,8 +711,9 @@ def refresh():
     """Put this version in charge of a schedule an earlier version saved.
 
     An update to the plugin can't touch the root-owned copy the timer runs,
-    so that copy stays as it was. This replaces it and rewrites the timer
-    from the saved times, without changing them. If the saved schedule can't
+    so that copy stays as it was. This stops the timer and any scheduler
+    already running, confirms it has exited, then replaces the copy and
+    rewrites the timer from the saved times, without changing them. If the saved schedule can't
     be read, the timer is switched off rather than left running old code.
     """
     if os.geteuid() != 0:
@@ -661,18 +722,21 @@ def refresh():
     try:
         entries = parse()
     except (ValueError, OSError) as err:
-        systemctl("disable", "--now", TIMER)
+        stop_scheduler()
+        systemctl("disable", TIMER)
         print(f"The saved schedule can't be read ({err}), so it was switched off. Set it again.", file=sys.stderr)
         return 1
     if not entries:
-        systemctl("disable", "--now", TIMER)
+        stop_scheduler()
+        systemctl("disable", TIMER)
         for path in (TIMER_FILE, SERVICE_FILE):
             remove_file(path)
         systemctl("daemon-reload")
         print("Schedule off")
         return 0
-    if not install(entries):
-        print("Updated, but the timer wouldn't start.", file=sys.stderr)
+    problem = install(entries)
+    if problem:
+        print(f"Not updated: {problem}.", file=sys.stderr)
         return 1
     print("Schedule updated")
     return 0

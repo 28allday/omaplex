@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "nosignal.plex",
   "name": "OmaPlex",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "author": "Gavin Nugent",
   "license": "MIT",
   "description": "Run a Plex Media Server from the Omarchy bar: installs Plex and starts it with the computer, turns it on and off, shows what's playing, scans libraries, sets up media drives and switches the computer off and on by the clock.",
