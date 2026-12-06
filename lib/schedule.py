@@ -5,7 +5,8 @@
                                 and how the last switch-off went
     schedule.py apply <7 days>  save a schedule and (re)start its timer (root)
     schedule.py run             switch off now if the schedule says so (root)
-    schedule.py listener        exit 0 if port 32400 here is held by Plex
+    schedule.py refresh         put this version in charge of a schedule saved
+                                by an earlier one, times unchanged (root)
 
 `apply` takes one word for each day, Monday first: "-" to stay on, or
 "HH:MM-HH:MM" for the off and on times. An off time before 06:00 belongs to
@@ -33,6 +34,7 @@ as a clock time, so summer and winter time changes can't shift it.
 """
 
 import datetime
+import hashlib
 import http.client
 import json
 import os
@@ -232,9 +234,26 @@ def wake_result(pair, boots):
     return "late"
 
 
+def file_digest(path):
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read(1024 * 1024)).hexdigest()
+    except OSError:
+        return ""
+
+
+def helper_outdated():
+    """Whether the timer's root-owned copy is not this version of the file.
+
+    The timer runs that copy, not the plugin's, so after an update it goes on
+    running the earlier version until root replaces it.
+    """
+    return file_digest(ROOT_COPY) != file_digest(os.path.abspath(__file__))
+
+
 def state():
     now = time.time()
-    result = {"set": False, "days": [None] * 7, "lateNight": LATE_NIGHT, "nextOff": 0, "nextOn": 0, "postponed": "",
+    result = {"set": False, "outdated": False, "days": [None] * 7, "lateNight": LATE_NIGHT, "nextOff": 0, "nextOn": 0, "postponed": "",
               "last": "", "lastWake": 0, "test": "", "error": "", "startUp": start_up_lock()}
     try:
         entries = parse()
@@ -243,6 +262,7 @@ def state():
         entries = []
     if entries:
         result["set"] = True
+        result["outdated"] = helper_outdated()
         result["days"] = week(entries)
         inside = current_window(entries, now)
         upcoming = next_window(entries, now)
@@ -312,10 +332,15 @@ def plex_service():
     return "unknown", ""
 
 
-def listener_owners(port=None):
-    """The accounts (uids) listening on a TCP port here, or None if unreadable."""
-    want = "%04X" % (PLEX_PORT if port is None else port)
-    owners = set()
+# 127.0.0.1 as the kernel writes it: in the IPv4 table, and in the IPv6 table
+# for a listener that takes IPv4 connections too (Plex listens that way).
+LOOPBACK = ("0100007F", "0000000000000000FFFF00000100007F")
+
+
+def tcp_sockets():
+    """Every TCP socket here as (local addr, local port, remote addr, remote
+    port, state, uid), or None if the kernel's tables can't be read whole."""
+    out = []
     for path in PROC_TCP:
         try:
             with open(path, "r", encoding="ascii", errors="replace") as fh:
@@ -329,50 +354,95 @@ def listener_owners(port=None):
         for line in text.splitlines()[1:]:
             f = line.split()
             # sl local remote state tx:rx tr:when retrnsmt uid timeout inode ...
-            if len(f) < 10 or f[3] != "0A":  # 0A is LISTEN
+            if len(f) < 10:
                 continue
-            if f[1].rsplit(":", 1)[-1].upper() != want:
-                continue
-            if not f[7].isdigit():
+            try:
+                laddr, lport = f[1].rsplit(":", 1)
+                raddr, rport = f[2].rsplit(":", 1)
+                out.append((laddr.upper(), int(lport, 16), raddr.upper(), int(rport, 16), f[3], int(f[7])))
+            except ValueError:
                 return None
-            owners.add(int(f[7]))
-    return owners
+    return out
 
 
-def listener_is_plex():
-    """Whether everything listening on Plex's port belongs to the Plex service."""
+def listener_owners(port=None, sockets=None):
+    """The accounts (uids) listening on a TCP port here, or None if unreadable."""
+    want = PLEX_PORT if port is None else port
+    sockets = tcp_sockets() if sockets is None else sockets
+    if sockets is None:
+        return None
+    return {uid for _, lport, _, _, state, uid in sockets if state == "0A" and lport == want}  # 0A: LISTEN
+
+
+def peer_owner(our_port, sockets=None):
+    """The account (uid) holding the other end of our own connection to Plex's
+    port, or None if that one socket can't be picked out.
+
+    A connection is two sockets. Ours is 127.0.0.1:our_port to
+    127.0.0.1:32400; the other end is the socket here whose local side is
+    127.0.0.1:32400 and whose remote side is 127.0.0.1:our_port. No other
+    socket on this computer can have that pair, so its owner is the program
+    that will read what we send.
+    """
+    sockets = tcp_sockets() if sockets is None else sockets
+    if sockets is None:
+        return None
+    owners = [uid for laddr, lport, raddr, rport, state, uid in sockets
+              if lport == PLEX_PORT and rport == our_port and state != "0A"
+              and laddr in LOOPBACK and raddr in LOOPBACK]
+    return owners[0] if len(owners) == 1 else None
+
+
+def plex_uid():
+    """The account the running Plex service uses, or None if it isn't running."""
     state, user = plex_service()
     if state != "running":
-        return False
+        return None
     try:
         # A service with no User= runs as root.
-        uid = pwd.getpwnam(user).pw_uid if user else 0
+        return pwd.getpwnam(user).pw_uid if user else 0
     except KeyError:
+        return None
+
+
+def peer_is_plex(sock):
+    """Whether this open connection ends at the Plex service.
+
+    The service must be running, the socket at the other end of this very
+    connection must belong to its account, and so must every listener on the
+    port (a second program sharing the port could take the next connection).
+    """
+    uid = plex_uid()
+    if uid is None:
         return False
-    owners = listener_owners()
-    # Every listener, not just one: a second program sharing the port could
-    # be handed the connection instead.
-    return owners == {uid}
+    try:
+        our_port = sock.getsockname()[1]
+    except OSError:
+        return False
+    sockets = tcp_sockets()
+    if sockets is None:
+        return False
+    return peer_owner(our_port, sockets) == uid and listener_owners(sockets=sockets) == {uid}
 
 
-def plex_request(path, token="", timeout=5, limit=MAX_PLEX_BODY):
-    """GET a path from the Plex server on this computer: (status, body).
+def plex_request(path, token="", timeout=5, limit=MAX_PLEX_BODY, method="GET"):
+    """Ask the Plex server on this computer for a path: (status, body).
 
-    The token is sent only if the listener is Plex; otherwise NotPlex is
-    raised and nothing is sent. Redirects are not followed and no proxy is
-    used: the answer is whatever this one connection returns.
+    The token is sent only on a connection whose other end is the Plex
+    service; otherwise NotPlex is raised and nothing is sent. The check is
+    made on the open connection itself, so what was checked is what receives
+    the token. Redirects are not followed and no proxy is used: the answer is
+    whatever this one connection returns.
     """
     headers = {"Accept": "application/json", "X-Plex-Product": "OmaPlex"}
     conn = http.client.HTTPConnection(PLEX_HOST, PLEX_PORT, timeout=timeout)
     try:
         conn.connect()
         if token:
-            # Checked with the connection already open, so it is this
-            # listener that was looked at, not one that came along later.
-            if not listener_is_plex():
+            if not peer_is_plex(conn.sock):
                 raise NotPlex("port %d is not held by Plex" % PLEX_PORT)
             headers["X-Plex-Token"] = token
-        conn.request("GET", path, headers=headers)
+        conn.request(method, path, headers=headers)
         resp = conn.getresponse()
         body = resp.read(limit + 1)
         if len(body) > limit:
@@ -511,6 +581,37 @@ def remove_file(path):
         pass
 
 
+def install(lines):
+    """Write the schedule, this version of the helper, and its timer (root)."""
+    # The timer runs a copy only root can change, never the plugin folder's.
+    with open(os.path.abspath(__file__), "r", encoding="utf-8") as fh:
+        source = fh.read(1024 * 1024)
+    write_file(ROOT_COPY, source, 0o755)
+    conf = ["# OmaPlex power schedule. Change it from the OmaPlex panel: Power schedule.",
+            "# day  off    on"]
+    conf += [f"{DAYS[d]}    {clock(off)}  {clock(on)}" for d, off, on in sorted(lines)]
+    write_file(CONF, "\n".join(conf) + "\n")
+    write_file(SERVICE_FILE, "\n".join([
+        "[Unit]",
+        "Description=OmaPlex: switch the computer off on schedule",
+        "",
+        "[Service]",
+        "Type=oneshot",
+        f"ExecStart=/usr/bin/python3 -I {ROOT_COPY} run",
+        "RuntimeDirectory=omaplex",
+        "StateDirectory=omaplex",
+        "TimeoutStartSec=infinity",
+        "",
+    ]))
+    # No Persistent=: an off time missed while the computer was off must
+    # never switch it off again the moment it starts.
+    write_file(TIMER_FILE, "\n".join(
+        ["[Unit]", "Description=OmaPlex: power schedule", "", "[Timer]"]
+        + [f"OnCalendar={SYSTEMD_DAYS[d]} *-*-* {clock(off)}:00" for d, off, _ in sorted(lines)]
+        + ["AccuracySec=1s", "", "[Install]", "WantedBy=timers.target", ""]))
+    return not (systemctl("daemon-reload") or systemctl("enable", TIMER) or systemctl("restart", TIMER))
+
+
 def apply(words):
     lines = []
     for slot, word in enumerate(words):
@@ -539,36 +640,41 @@ def apply(words):
         print("Schedule off")
         return 0
 
-    # The timer runs a copy only root can change, never the plugin folder's.
-    with open(os.path.abspath(__file__), "r", encoding="utf-8") as fh:
-        source = fh.read(1024 * 1024)
-    write_file(ROOT_COPY, source, 0o755)
-    conf = ["# OmaPlex power schedule. Change it from the OmaPlex panel: Power schedule.",
-            "# day  off    on"]
-    conf += [f"{DAYS[d]}    {clock(off)}  {clock(on)}" for d, off, on in sorted(lines)]
-    write_file(CONF, "\n".join(conf) + "\n")
-    write_file(SERVICE_FILE, "\n".join([
-        "[Unit]",
-        "Description=OmaPlex: switch the computer off on schedule",
-        "",
-        "[Service]",
-        "Type=oneshot",
-        f"ExecStart=/usr/bin/python3 -I {ROOT_COPY} run",
-        "RuntimeDirectory=omaplex",
-        "StateDirectory=omaplex",
-        "TimeoutStartSec=infinity",
-        "",
-    ]))
-    # No Persistent=: an off time missed while the computer was off must
-    # never switch it off again the moment it starts.
-    write_file(TIMER_FILE, "\n".join(
-        ["[Unit]", "Description=OmaPlex: power schedule", "", "[Timer]"]
-        + [f"OnCalendar={SYSTEMD_DAYS[d]} *-*-* {clock(off)}:00" for d, off, _ in sorted(lines)]
-        + ["AccuracySec=1s", "", "[Install]", "WantedBy=timers.target", ""]))
-    if systemctl("daemon-reload") or systemctl("enable", TIMER) or systemctl("restart", TIMER):
+    if not install(lines):
         print("Saved, but the timer wouldn't start.", file=sys.stderr)
         return 1
     print("Schedule saved")
+    return 0
+
+
+def refresh():
+    """Put this version in charge of a schedule an earlier version saved.
+
+    An update to the plugin can't touch the root-owned copy the timer runs,
+    so that copy stays as it was. This replaces it and rewrites the timer
+    from the saved times, without changing them. If the saved schedule can't
+    be read, the timer is switched off rather than left running old code.
+    """
+    if os.geteuid() != 0:
+        print("Updating the schedule needs your password.", file=sys.stderr)
+        return 1
+    try:
+        entries = parse()
+    except (ValueError, OSError) as err:
+        systemctl("disable", "--now", TIMER)
+        print(f"The saved schedule can't be read ({err}), so it was switched off. Set it again.", file=sys.stderr)
+        return 1
+    if not entries:
+        systemctl("disable", "--now", TIMER)
+        for path in (TIMER_FILE, SERVICE_FILE):
+            remove_file(path)
+        systemctl("daemon-reload")
+        print("Schedule off")
+        return 0
+    if not install(entries):
+        print("Updated, but the timer wouldn't start.", file=sys.stderr)
+        return 1
+    print("Schedule updated")
     return 0
 
 
@@ -580,8 +686,8 @@ def main(argv):
         return 0
     if len(argv) == 2 and argv[1] == "run":
         return run()
-    if len(argv) == 2 and argv[1] == "listener":
-        return 0 if listener_is_plex() else 1
+    if len(argv) == 2 and argv[1] == "refresh":
+        return refresh()
     print(__doc__.strip(), file=sys.stderr)
     return 2
 

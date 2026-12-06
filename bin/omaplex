@@ -10,6 +10,8 @@
 #   omaplex scan <library-id>   ask Plex to scan one library for new files
 #   omaplex schedule <7 days>   save the power schedule, Monday first: each day
 #                               is - (stay on) or HH:MM-HH:MM (off and on)
+#   omaplex schedule-update     put this version in charge of a schedule saved
+#                               by an earlier one, times unchanged
 #   omaplex passwordless        open Omarchy's Passwordless Login set-up
 #   omaplex setup install|drive|server|schedule|uninstall
 #                               run a set-up step in a floating terminal
@@ -81,6 +83,18 @@ cmd_schedule() {
   esac
 }
 
+cmd_schedule_update() {
+  # After an update the timer still runs the earlier version's root-owned
+  # copy. One password prompt replaces it; the saved times stay as they are.
+  local rc=0
+  pkexec /usr/bin/python3 -I "$LIB/schedule.py" refresh || rc=$?
+  case $rc in
+    0) ;;
+    126 | 127) fail "Password prompt cancelled." ;;
+    *) exit "$rc" ;;
+  esac
+}
+
 cmd_setup() {
   local step="${1:-}"
   case $step in
@@ -114,6 +128,7 @@ case $1 in
     shift
     cmd_schedule "$@"
     ;;
+  schedule-update) cmd_schedule_update ;;
   passwordless)
     command -v omarchy-setup-security-passwordless-login >/dev/null ||
       fail "Passwordless Login needs Omarchy 4.6 or newer. Update Omarchy first."

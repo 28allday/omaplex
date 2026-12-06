@@ -3,6 +3,11 @@
 
     status.py <token-file>                 snapshot
     status.py <token-file> --scan <id>     ask Plex to scan one library
+    status.py - --quiet-scans              set Plex to notice new files as they
+                                           appear, not re-read libraries on a
+                                           timer; the token comes on stdin and
+                                           the number of settings changed is
+                                           printed
 
 Talks to the local server only (127.0.0.1:32400). Every read is bounded and
 every request has a short timeout, so a wedged server can't hang the panel.
@@ -52,8 +57,8 @@ class PlexStatus(Exception):
         self.code = code
 
 
-def request(path, token=""):
-    status, body = schedule.plex_request(path, token, TIMEOUT, MAX_BODY)
+def request(path, token="", method="GET"):
+    status, body = schedule.plex_request(path, token, TIMEOUT, MAX_BODY, method)
     if status != 200:
         raise PlexStatus(status)
     return json.loads(body.decode("utf-8", "replace")) if body.strip() else {}
@@ -250,7 +255,52 @@ def scan(token_path, library_id):
     return 0
 
 
+# Plex settings that decide how often it wakes the disks.
+QUIET_SCANS = (("ScheduledLibraryUpdatesEnabled", "0"), ("FSEventLibraryUpdatesEnabled", "1"),
+               ("FSEventLibraryPartialScanEnabled", "1"))
+
+
+def setting_ids(node, found, depth=0):
+    """Every "id" in Plex's settings answer, wherever it sits."""
+    if depth > 6:
+        return
+    if isinstance(node, dict):
+        if isinstance(node.get("id"), str):
+            found.add(node["id"])
+        for value in node.values():
+            setting_ids(value, found, depth + 1)
+    elif isinstance(node, list):
+        for value in node[:2000]:
+            setting_ids(value, found, depth + 1)
+
+
+def quiet_scans():
+    token = sys.stdin.read(256).strip()
+    if not token or not token.replace("-", "").replace("_", "").isalnum():
+        print("No usable Plex sign-in was given.", file=sys.stderr)
+        return 1
+    changed = 0
+    try:
+        have = set()
+        setting_ids(request("/:/prefs", token), have)
+        for key, value in QUIET_SCANS:
+            # Only touch settings this Plex version actually has.
+            if key not in have:
+                continue
+            request(f"/:/prefs?{key}={value}", token, "PUT")
+            changed += 1
+    except schedule.NotPlex:
+        print("Port 32400 isn't held by Plex, so the sign-in wasn't sent.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, http.client.HTTPException, PlexStatus):
+        pass  # report what did change; the caller explains the rest
+    print(changed)
+    return 0
+
+
 def main(argv):
+    if len(argv) == 3 and argv[1] == "-" and argv[2] == "--quiet-scans":
+        return quiet_scans()
     if len(argv) == 2:
         print(json.dumps(snapshot(argv[1])))
         return 0

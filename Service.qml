@@ -29,6 +29,9 @@ Item {
   // none), why a switch-off is waiting, and how the last one went
   // ("", "ok", "hung" or "late").
   property bool scheduleSet: false
+  // The timer still runs an earlier version's root-owned helper: it has to be
+  // replaced, with the password, before the schedule is this version's.
+  property bool scheduleOutdated: false
   // Seven days, Monday first: null (stays on) or { off: "HH:MM", on: "HH:MM" }.
   property var scheduleDays: []
   // Off times earlier than this many minutes past midnight belong to the
@@ -112,6 +115,7 @@ Item {
     powerProfile = String(s.powerProfile || "")
     var sched = s.schedule || {}
     scheduleSet = sched.set === true
+    scheduleOutdated = sched.outdated === true
     scheduleDays = sched.days instanceof Array ? sched.days : []
     scheduleLateNight = Number(sched.lateNight) || 360
     scheduleNextOff = Number(sched.nextOff) || 0
@@ -156,6 +160,7 @@ Item {
   function addDrive() { Quickshell.execDetached([helper, "setup", "drive"]) }
   function uninstall() { Quickshell.execDetached([helper, "setup", "uninstall"]) }
   function saveSchedule(words) { run(["schedule"].concat(words), "Saving the schedule…") }
+  function updateSchedule() { run(["schedule-update"], "Updating the schedule…") }
   function passwordlessSetup() { Quickshell.execDetached([helper, "passwordless"]) }
   function scheduleSetup() { Quickshell.execDetached([helper, "setup", "schedule"]) }
   function serverSetup() { Quickshell.execDetached([helper, "setup", "server"]) }
@@ -227,6 +232,7 @@ Item {
         var said = String(actionOut.text || "").trim()
         root.actionStatus = said === "Connected" ? "Connected to Plex"
           : said === "Schedule saved" ? "Schedule saved"
+          : said === "Schedule updated" ? "Schedule updated: it now runs this version"
           : said === "Schedule off" ? "Schedule off: this computer stays on"
           : root._pendingLabel
         if (root.actionStatus !== "") actionStatusTimer.restart()

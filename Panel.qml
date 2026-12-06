@@ -87,6 +87,7 @@ Panel {
 
   function scheduleMeta() {
     if (!plex.scheduleSet) return "Off: this computer stays on"
+    if (plex.scheduleOutdated) return "Still running the earlier version: press to update it (asks your password)"
     if (plex.startUp !== "open") return "Needs Passwordless Login to come back on by itself"
     if (plex.schedulePostponed !== "") return "Switch-off is waiting: " + plex.schedulePostponed
     var next = plex.scheduleNextOff > 0
@@ -185,6 +186,13 @@ Panel {
   }
 
   function toggleSchedule() {
+    // An earlier version's helper is still in charge of the timer. Nothing
+    // else about the schedule can be done until it has been replaced.
+    if (plex.scheduleOutdated) {
+      scheduleOpen = false
+      plex.updateSchedule()
+      return
+    }
     scheduleOpen = !scheduleOpen
     if (scheduleOpen) loadDraft()
   }
