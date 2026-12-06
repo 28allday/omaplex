@@ -80,13 +80,133 @@ Panel {
     return plex.statusText + (plex.enabled ? " · starts with the computer" : "")
   }
 
+  function clockTime(epochSec) {
+    return Qt.formatDateTime(new Date(epochSec * 1000), "ddd HH:mm")
+  }
+
+  function scheduleMeta() {
+    if (!plex.scheduleSet) return "Off: this computer stays on"
+    if (plex.startUp !== "open") return "Needs Passwordless Login to come back on by itself"
+    if (plex.schedulePostponed !== "") return "Switch-off is waiting: " + plex.schedulePostponed
+    var next = plex.scheduleNextOff > 0
+      ? "Off " + clockTime(plex.scheduleNextOff) + " · on " + clockTime(plex.scheduleNextOn)
+      : ""
+    if (plex.scheduleLast === "late") return "Didn't switch back on last time · " + next
+    if (plex.scheduleLast === "hung") return "Got stuck switching off last time · " + next
+    return next
+  }
+
+  // ---- power schedule editor ----
+  // A working copy of the week, changed freely and written only by Save.
+  property bool scheduleOpen: false
+  property var draft: []
+  property int draftDay: 0
+  property bool draftDirty: false
+  readonly property var dayNames: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+  readonly property int timeStep: 15
+
+  function toMinutes(text) {
+    var parts = String(text || "").split(":")
+    return (parseInt(parts[0], 10) || 0) * 60 + (parseInt(parts[1], 10) || 0)
+  }
+
+  function toClock(minutes) {
+    var h = Math.floor(minutes / 60), m = minutes % 60
+    return (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m
+  }
+
+  function loadDraft() {
+    var days = [], off = 0, on = 480, i
+    // Days that stay on start from the times another day already uses.
+    for (i = 0; i < 7; i++) {
+      var first = plex.scheduleDays[i]
+      if (first) { off = toMinutes(first.off); on = toMinutes(first.on); break }
+    }
+    for (i = 0; i < 7; i++) {
+      var d = plex.scheduleDays[i]
+      days.push(d ? { enabled: true, off: toMinutes(d.off), on: toMinutes(d.on) }
+                  : { enabled: false, off: off, on: on })
+    }
+    draft = days
+    draftDirty = false
+  }
+
+  function changeDraft(change) {
+    var days = []
+    for (var i = 0; i < draft.length; i++) days.push({ enabled: draft[i].enabled, off: draft[i].off, on: draft[i].on })
+    change(days)
+    draft = days
+    draftDirty = true
+  }
+
+  function draftAt(i) { return draft[i] || { enabled: false, off: 0, on: 480 } }
+
+  function toggleDraftDay() {
+    changeDraft(function(days) { days[draftDay].enabled = !days[draftDay].enabled })
+  }
+
+  function nudgeTime(which, steps) {
+    changeDraft(function(days) {
+      var day = days[draftDay]
+      day.enabled = true
+      day[which] = (day[which] + steps * timeStep + 1440) % 1440
+      // The two can't be the same moment: step over it.
+      if (day.off === day.on) day[which] = (day[which] + steps * timeStep + 1440) % 1440
+    })
+  }
+
+  function copyDraftDay() {
+    changeDraft(function(days) {
+      var from = days[draftDay]
+      for (var i = 0; i < days.length; i++) days[i] = { enabled: from.enabled, off: from.off, on: from.on }
+    })
+  }
+
+  function saveDraft() {
+    if (plex.busy || !draftDirty) return
+    var words = []
+    for (var i = 0; i < 7; i++) {
+      var d = draftAt(i)
+      words.push(d.enabled ? toClock(d.off) + "-" + toClock(d.on) : "-")
+    }
+    plex.saveSchedule(words)
+  }
+
+  // "Switches off Tue 00:30, back on Tue 08:00": the real days, since a time
+  // after midnight falls on the next morning.
+  function draftSummary() {
+    var d = draftAt(draftDay)
+    if (!d.enabled) return "Stays on all day"
+    var offDay = d.off < plex.scheduleLateNight ? draftDay + 1 : draftDay
+    var onDay = d.on > d.off ? offDay : offDay + 1
+    return "Switches off " + dayNames[offDay % 7].substring(0, 3) + " " + toClock(d.off)
+      + ", back on " + dayNames[onDay % 7].substring(0, 3) + " " + toClock(d.on)
+  }
+
+  function toggleSchedule() {
+    scheduleOpen = !scheduleOpen
+    if (scheduleOpen) loadDraft()
+  }
+
+  Connections {
+    target: plex
+    // Follow the saved schedule until the first change is made here.
+    function onScheduleDaysChanged() { if (!root.draftDirty) root.loadDraft() }
+    function onActionStatusChanged() {
+      if (plex.actionStatus.indexOf("Schedule") === 0) root.draftDirty = false
+    }
+  }
+
   function navKeys() {
     var keys = []
     if (!plex.installed) return plex.loaded ? ["install"] : []
     keys.push("power", "boot", "open")
     if (showClaim) keys.push("claim")
     if (showConnect) keys.push("connect")
-    keys.push("server", "drive", "restart")
+    keys.push("server", "schedule")
+    if (scheduleOpen && plex.startUp !== "open") keys.push("sch:unlock")
+    if (scheduleOpen) keys.push("sch:day", "sch:switch", "sch:off", "sch:on", "sch:all", "sch:save", "sch:more")
+    keys.push("drive", "restart")
     if (plex.connected) {
       for (var i = 0; i < plex.libraries.length; i++) keys.push("lib:" + plex.libraries[i].id)
     }
@@ -111,16 +231,30 @@ Panel {
     scrollCursorIntoView()
   }
 
+  // Steps that open their own window. The panel closes first: left open it
+  // keeps the keyboard, and the next Enter would land on a row here instead
+  // of in the new window.
+  function launch(step) {
+    root.close()
+    step()
+  }
+
   function activate(key) {
-    if (key === "install") plex.install()
+    if (key === "install") launch(function() { plex.install() })
     else if (key === "power") plex.toggleRunning()
     else if (key === "boot") plex.setBoot(!plex.enabled)
     else if (key === "open" || key === "claim") plex.openWeb()
     else if (key === "connect") plex.connect()
-    else if (key === "server") plex.serverSetup()
-    else if (key === "drive") plex.addDrive()
+    else if (key === "server") launch(function() { plex.serverSetup() })
+    else if (key === "schedule") toggleSchedule()
+    else if (key === "sch:day" || key === "sch:switch") toggleDraftDay()
+    else if (key === "sch:all") copyDraftDay()
+    else if (key === "sch:save") saveDraft()
+    else if (key === "sch:unlock") launch(function() { plex.passwordlessSetup() })
+    else if (key === "sch:more") launch(function() { plex.scheduleSetup() })
+    else if (key === "drive") launch(function() { plex.addDrive() })
     else if (key === "restart") plex.restart()
-    else if (key === "uninstall") plex.uninstall()
+    else if (key === "uninstall") launch(function() { plex.uninstall() })
     else if (key.indexOf("lib:") === 0) plex.scan(libraryById(key.substring(4)))
   }
 
@@ -160,6 +294,7 @@ Panel {
     if (opened) {
       cursorActive = false
       cursorKey = ""
+      scheduleOpen = false
       if (panelFlick) panelFlick.contentY = 0
       plex.refresh()
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -224,6 +359,9 @@ Panel {
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) { root.moveCursor(1); return }
         if (dy !== 0) root.moveCursor(dy)
+        else if (root.cursorKey === "sch:day") root.draftDay = Math.max(0, Math.min(6, root.draftDay + dx))
+        else if (root.cursorKey === "sch:off") root.nudgeTime("off", dx)
+        else if (root.cursorKey === "sch:on") root.nudgeTime("on", dx)
       }
       onActivateRequested: if (root.cursorActive) root.activate(root.cursorKey)
       onCloseRequested: root.close()
@@ -369,6 +507,188 @@ Panel {
             }
 
             ActionRow {
+              rowKey: "schedule"
+              icon: root.glyph(0xF0954)
+              title: "Power schedule"
+              subtitle: root.scheduleMeta()
+              trailing: Component {
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.glyph(root.scheduleOpen ? 0xF0143 : 0xF0140)
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.icon
+                }
+              }
+            }
+
+            // The week, edited in place. Nothing is written until Save.
+            Column {
+              id: editor
+              visible: root.scheduleOpen
+              width: parent.width
+              spacing: Style.space(8)
+              topPadding: Style.space(2)
+              bottomPadding: Style.space(8)
+
+              // An encrypted drive asks for its password at every start, so
+              // the computer would switch on and then sit waiting. Omarchy's
+              // own Passwordless Login is the fix; it explains the trade-off.
+              ActionRow {
+                rowKey: "sch:unlock"
+                visible: plex.startUp !== "open"
+                icon: root.glyph(0xF033E)
+                title: "Turn on Passwordless Login"
+                subtitle: plex.startUp === "limited"
+                  ? "It's on for a few starts only: set it to Always"
+                  : "This drive is locked: it would wait for its password"
+              }
+
+              Item {
+                readonly property string rowKey: "sch:day"
+                width: parent.width
+                implicitHeight: chips.implicitHeight
+
+                Row {
+                  id: chips
+                  x: Style.space(10)
+                  width: parent.width - Style.space(20)
+                  spacing: Style.space(4)
+
+                  Repeater {
+                    model: 7
+                    DayChip {
+                      required property int index
+                      width: (chips.width - chips.spacing * 6) / 7
+                      day: index
+                    }
+                  }
+                }
+              }
+
+              CursorSurface {
+                readonly property string rowKey: "sch:switch"
+                width: parent.width
+                hasCursor: root.has("sch:switch")
+                foreground: root.foreground
+                implicitHeight: switchLine.implicitHeight + Style.space(8)
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: root.setCursor("sch:switch")
+                  onClicked: root.toggleDraftDay()
+                }
+
+                RowLayout {
+                  id: switchLine
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(10)
+                  anchors.rightMargin: Style.space(10)
+
+                  ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(1)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.dayNames[root.draftDay]
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                    }
+
+                    Text {
+                      textFormat: Text.PlainText
+                      Layout.fillWidth: true
+                      text: root.draftSummary()
+                      color: root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      elide: Text.ElideRight
+                    }
+                  }
+
+                  ToggleSwitch {
+                    checked: root.draftAt(root.draftDay).enabled
+                    cursorRing: false
+                    foreground: root.foreground
+                    onToggled: root.toggleDraftDay()
+                  }
+                }
+              }
+
+              Row {
+                x: Style.space(10)
+                width: parent.width - Style.space(20)
+                spacing: Style.space(8)
+
+                TimeStepper {
+                  width: (parent.width - parent.spacing) / 2
+                  rowKey: "sch:off"
+                  label: "Off at"
+                  which: "off"
+                }
+
+                TimeStepper {
+                  width: (parent.width - parent.spacing) / 2
+                  rowKey: "sch:on"
+                  label: "On at"
+                  which: "on"
+                }
+              }
+
+              Row {
+                x: Style.space(10)
+                spacing: Style.space(8)
+
+                Button {
+                  readonly property string rowKey: "sch:all"
+                  text: "Same every day"
+                  tooltipText: "Use " + root.dayNames[root.draftDay] + "'s times for the whole week"
+                  bordered: true
+                  hasCursor: root.has("sch:all")
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.bodySmall
+                  onHovered: function(on) { if (on) root.setCursor("sch:all") }
+                  onClicked: root.copyDraftDay()
+                }
+
+                Button {
+                  readonly property string rowKey: "sch:save"
+                  text: "Save"
+                  bordered: true
+                  selected: root.draftDirty
+                  enabled: root.draftDirty && !plex.busy
+                  opacity: enabled ? 1.0 : 0.45
+                  hasCursor: root.has("sch:save")
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.bodySmall
+                  onHovered: function(on) { if (on) root.setCursor("sch:save") }
+                  onClicked: root.saveDraft()
+                }
+
+                Button {
+                  readonly property string rowKey: "sch:more"
+                  text: "Test and fixes"
+                  tooltipText: "Check that this computer switches itself back on"
+                  bordered: true
+                  hasCursor: root.has("sch:more")
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.bodySmall
+                  onHovered: function(on) { if (on) root.setCursor("sch:more") }
+                  onClicked: root.activate("sch:more")
+                }
+              }
+            }
+
+            ActionRow {
               rowKey: "drive"
               icon: root.glyph(0xF02CA)
               title: "Add a media drive"
@@ -485,6 +805,129 @@ Panel {
             muted: true
           }
         }
+      }
+    }
+  }
+
+  // One day of the week in the schedule editor: lit when the computer
+  // switches off that day, outlined when it's the day being edited.
+  component DayChip: Rectangle {
+    id: chip
+    property int day: 0
+    readonly property var entry: root.draftAt(day)
+    readonly property bool picked: root.draftDay === day
+    readonly property bool hot: chipMouse.containsMouse || (picked && root.has("sch:day"))
+
+    implicitHeight: chipCol.implicitHeight + Style.space(10)
+    radius: Style.cornerRadius
+    color: entry.enabled
+      ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, hot ? 0.38 : 0.26)
+      : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, hot ? 0.12 : 0.05)
+    border.width: picked ? 2 : 1
+    border.color: picked ? Color.accent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
+
+    Column {
+      id: chipCol
+      anchors.centerIn: parent
+      spacing: Style.space(1)
+
+      Text {
+        textFormat: Text.PlainText
+        anchors.horizontalCenter: parent.horizontalCenter
+        text: root.dayNames[chip.day].substring(0, 3)
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        anchors.horizontalCenter: parent.horizontalCenter
+        text: chip.entry.enabled ? root.toClock(chip.entry.off) : "on"
+        color: chip.entry.enabled ? root.foreground : root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+    }
+
+    MouseArea {
+      id: chipMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: root.setCursor("sch:day")
+      // A second click on the day already picked switches it on or off.
+      onClicked: {
+        if (chip.picked) root.toggleDraftDay()
+        else root.draftDay = chip.day
+      }
+    }
+  }
+
+  // "Off at  − 00:00 +": one of the picked day's two times. The buttons, the
+  // mouse wheel and the left and right keys all move it a quarter of an hour.
+  component TimeStepper: CursorSurface {
+    id: stepper
+    property string rowKey: ""
+    property string label: ""
+    property string which: "off"
+    readonly property var entry: root.draftAt(root.draftDay)
+
+    hasCursor: root.has(rowKey)
+    foreground: root.foreground
+    opacity: entry.enabled ? 1.0 : 0.45
+    implicitHeight: stepLayout.implicitHeight + Style.space(10)
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      acceptedButtons: Qt.NoButton
+      onEntered: root.setCursor(stepper.rowKey)
+      onWheel: function(wheel) { root.nudgeTime(stepper.which, wheel.angleDelta.y > 0 ? 1 : -1) }
+    }
+
+    RowLayout {
+      id: stepLayout
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(8)
+      anchors.rightMargin: Style.space(8)
+      spacing: Style.space(6)
+
+      Text {
+        textFormat: Text.PlainText
+        Layout.fillWidth: true
+        text: stepper.label
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      PanelActionButton {
+        iconText: root.glyph(0xF0374)
+        tooltipText: "Earlier"
+        bordered: true
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        onClicked: root.nudgeTime(stepper.which, -1)
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: root.toClock(stepper.entry[stepper.which])
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+      }
+
+      PanelActionButton {
+        iconText: root.glyph(0xF0415)
+        tooltipText: "Later"
+        bordered: true
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        onClicked: root.nudgeTime(stepper.which, 1)
       }
     }
   }

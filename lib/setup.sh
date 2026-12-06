@@ -6,6 +6,7 @@
 #   setup.sh drive       make a media drive always available to Plex
 #   setup.sh uninstall   remove Plex and undo what install did
 #   setup.sh server      turn dedicated-server mode (never sleep) on or off
+#   setup.sh schedule    test and fix switching off and on by the clock
 #
 # Everything the user reads is plain English: no fstab, setfacl or AUR.
 
@@ -779,6 +780,147 @@ step_drive() {
   ok "Done. In Plex, add a library and point it at $mount_point"
 }
 
+# ---------- power schedule ----------
+
+SCHEDULE_BIN=/usr/local/lib/omaplex/omaplex-schedule
+SCHEDULE_CONF=/etc/omaplex/schedule.conf
+SCHEDULE_SERVICE=/etc/systemd/system/omaplex-poweroff.service
+SCHEDULE_TIMER=/etc/systemd/system/omaplex-poweroff.timer
+SCHEDULE_STATE=/var/lib/omaplex
+# Boot options are added the way Omarchy adds its own: a small file here,
+# then limine-update.
+BOOT_OPTIONS_DIR=/etc/limine-entry-tool.d
+WATCHDOG_OPTION="$BOOT_OPTIONS_DIR/omaplex-watchdog.conf"
+RTC_OPTION="$BOOT_OPTIONS_DIR/omaplex-rtc-alarm.conf"
+TEST_SECONDS=300
+
+boot_options_available() {
+  [[ -d $BOOT_OPTIONS_DIR ]] && need limine-update
+}
+
+# boot_option <file> <kernel option> <what it's for>: add or remove one.
+boot_option() {
+  local file="$1" option="$2"
+  if [[ -e $file ]]; then
+    sudo rm -f "$file"
+  else
+    printf '%s\n' "# $3 (set up by OmaPlex)." "KERNEL_CMDLINE[default]+=\" $option\"" |
+      sudo tee "$file" >/dev/null
+  fi
+  gum spin --title "Updating the start-up menu…" -- sudo limine-update ||
+    die "Couldn't update the start-up menu."
+  ok "Done. It takes effect the next time this computer starts."
+}
+
+schedule_watchdog() {
+  if [[ -e $WATCHDOG_OPTION ]]; then
+    gum confirm "Recovery from a stuck switch-off is on. Turn it off?" && boot_option "$WATCHDOG_OPTION" "" ""
+    return 0
+  fi
+  [[ -e /sys/class/watchdog/watchdog0 ]] || {
+    note "This computer has no watchdog, the part that could restart it, so this isn't available."
+    return 0
+  }
+  note "Some computers now and then get stuck in the very last step of switching off:"
+  note "still powered, but frozen, so they never switch back on. With this on, a computer"
+  note "stuck like that restarts itself after about 10 minutes instead."
+  gum confirm "Turn on recovery from a stuck switch-off?" || return 0
+  boot_option "$WATCHDOG_OPTION" "watchdog.stop_on_reboot=0" "Restart if the last step of switching off gets stuck"
+  note "Run the test from this menu afterwards, to check it still stays off until its time."
+}
+
+schedule_rtc() {
+  if [[ -e $RTC_OPTION ]]; then
+    gum confirm "The other way of waking is on. Turn it off?" && boot_option "$RTC_OPTION" "" ""
+    return 0
+  fi
+  note "Computers switch themselves on with an alarm in their clock. A few need that alarm"
+  note "set in a different way before it works. Try this if the test didn't bring the"
+  note "computer back on. Also check its BIOS set-up for a \"wake on clock\" or \"ErP\" setting."
+  gum confirm "Use the other way of setting the alarm?" || return 0
+  boot_option "$RTC_OPTION" "rtc_cmos.use_acpi_alarm=1" "Set the switch-on alarm through ACPI"
+  note "Restart this computer, then run the test again."
+}
+
+schedule_test() {
+  local wake
+  note "This computer switches off now and should come back on by itself in $((TEST_SECONDS / 60)) minutes."
+  note "Plex and anything else that's running stops. Save your work first."
+  note "Afterwards, open this again to see whether it worked."
+  if [[ $(python3 -I "$HERE/schedule.py" state 2>/dev/null) != *'"startUp": "open"'* ]]; then
+    note "This computer's drive is locked with a password, so after it switches on it will"
+    note "wait for that password. Turn on Passwordless Login first (Omarchy menu: Setup,"
+    note "Security), or be there to type it."
+  fi
+  gum confirm --default=false "Switch this computer off now?" || return 0
+  wake=$(($(date +%s) + TEST_SECONDS))
+  sudo install -d -m 755 "$SCHEDULE_STATE"
+  printf '%s %s\n' "$(date +%s)" "$wake" | sudo tee "$SCHEDULE_STATE/wake-test" >/dev/null
+  sudo rtcwake -m off -t "$wake"
+  exit 0
+}
+
+# What the last test and the last scheduled switch-off did.
+schedule_report() {
+  local state test last
+  state=$(python3 -I "$HERE/schedule.py" state 2>/dev/null || true)
+  test=$(sed -n 's/.*"test": "\([a-z]*\)".*/\1/p' <<<"$state")
+  last=$(sed -n 's/.*"last": "\([a-z]*\)".*/\1/p' <<<"$state")
+  case $test in
+    ok) ok "Test passed: this computer switched off and came back on by itself." ;;
+    late) gum style --foreground 1 "✗ Test failed: this computer didn't come back on by itself." ;;
+    hung) gum style --foreground 1 "✗ Test failed: this computer got stuck switching off." ;;
+  esac
+  case $last in
+    ok) ok "The last scheduled switch-off worked: it came back on by itself." ;;
+    late) gum style --foreground 1 "✗ After the last scheduled switch-off, it didn't come back on by itself." ;;
+    hung) gum style --foreground 1 "✗ The last scheduled switch-off got stuck before the power went off." ;;
+  esac
+}
+
+step_schedule() {
+  local choice options
+  say "Power schedule: test and fixes"
+  note "The days and times are set in the OmaPlex panel. This is for checking that this"
+  note "computer really does switch itself back on, and for fixing it when it doesn't."
+  while true; do
+    echo
+    schedule_report
+    options=("Test that this computer switches itself back on")
+    if boot_options_available; then
+      options+=("Recover if switching off gets stuck: $([[ -e $WATCHDOG_OPTION ]] && echo on || echo off)")
+      options+=("Another way of waking, if the test fails: $([[ -e $RTC_OPTION ]] && echo on || echo off)")
+    fi
+    options+=("Done")
+    choice=$(printf '%s\n' "${options[@]}" | gum choose --header "What would you like to do?" || true)
+    case $choice in
+      Test*) schedule_test ;;
+      Recover*) schedule_watchdog ;;
+      Another*) schedule_rtc ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+remove_schedule() {
+  local changed=0 f
+  if [[ -e $SCHEDULE_TIMER || -e $SCHEDULE_CONF || -e $SCHEDULE_BIN ]]; then
+    sudo systemctl disable --now "$(basename "$SCHEDULE_TIMER")" >/dev/null 2>&1 || true
+    sudo rm -f "$SCHEDULE_TIMER" "$SCHEDULE_SERVICE" "$SCHEDULE_BIN" "$SCHEDULE_CONF"
+    sudo systemctl daemon-reload
+  fi
+  sudo rm -rf --one-file-system "$SCHEDULE_STATE"
+  sudo rmdir "$(dirname "$SCHEDULE_CONF")" "$(dirname "$SCHEDULE_BIN")" 2>/dev/null || true
+  for f in "$WATCHDOG_OPTION" "$RTC_OPTION"; do
+    [[ -e $f ]] || continue
+    sudo rm -f "$f"
+    changed=1
+  done
+  if ((changed)) && need limine-update; then
+    sudo limine-update >/dev/null 2>&1 || true
+  fi
+}
+
 # ---------- uninstall ----------
 
 step_uninstall() {
@@ -789,6 +931,7 @@ step_uninstall() {
   # Read before anything is removed: the link is the only record of where.
   artwork=$(artwork_home)
 
+  remove_schedule
   remove_spindown_watcher
 
   # Only undo server mode if OmaPlex turned it on.
@@ -861,8 +1004,9 @@ case "${1:-}" in
   drive) step_drive ;;
   uninstall) step_uninstall ;;
   server) step_server ;;
+  schedule) step_schedule ;;
   *)
-    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

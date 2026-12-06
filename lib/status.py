@@ -10,11 +10,16 @@ The token is read from its file here and sent as a header, never as argv.
 """
 
 import json
+import os
 import socket
 import subprocess
 import sys
 import urllib.error
 import urllib.request
+
+# python3 -I leaves this file's folder off the import path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import schedule  # noqa: E402
 
 BASE = "http://127.0.0.1:32400"
 SERVICE = "plexmediaserver.service"
@@ -98,6 +103,13 @@ def power_profile():
     return clip(out.strip().partition(" ")[2].strip('"'), 20)
 
 
+def power_schedule():
+    try:
+        return schedule.state()
+    except Exception:  # the schedule must never take the panel down with it
+        return {"set": False}
+
+
 def lan_address():
     # A UDP "connect" sends nothing; it just asks the kernel which source
     # address it would route from, which is the one other devices can reach.
@@ -164,6 +176,7 @@ def snapshot(token_path):
         "address": lan_address(),
         "serverMode": server_mode(),
         "powerProfile": power_profile(),
+        "schedule": power_schedule(),
         "reachable": False,
         "claimed": False,
         "version": "",

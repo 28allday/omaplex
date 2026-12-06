@@ -23,6 +23,9 @@ lives on, all without opening a terminal or typing a command.
   look for new files straight away.
 - **Media drives.** Set up a drive for your films, TV and music. It opens
   every time your computer starts and Plex can read everything on it.
+- **Power schedule.** Have the computer switch itself off and back on at the
+  times you choose, on the days you choose. It waits if someone is still
+  watching.
 - **The Plex icon tells you how things are.** Bright while Plex is running, dim
   while it's stopped, and your theme's accent colour while someone is
   watching something.
@@ -80,6 +83,7 @@ Click the Plex icon in the bar to open the panel.
 | **Open Plex** | Opens Plex, where you watch things and change settings |
 | **Connect OmaPlex to Plex** | Shows what's playing and your libraries in the panel (only needed once) |
 | **Dedicated server** | Keeps this computer awake for Plex (see below) |
+| **Power schedule** | Switches this computer off and back on at set times (see below) |
 | **Add a media drive** | Sets up a drive for your media (see below) |
 | **Restart Plex** | Turns Plex off and on again, which fixes most hiccups |
 | **Now playing** | Who's watching what, on which device, and how far in |
@@ -119,6 +123,67 @@ in the panel later). OmaPlex then:
 On a laptop the question defaults to no. Choosing **Dedicated server** again
 turns it off and puts your previous power profile back, and so does
 **Remove Plex**.
+
+## Power schedule
+
+A server nobody uses overnight doesn't need to be on overnight. Choose
+**Power schedule** in the panel to have the computer switch itself off and
+back on by the clock.
+
+The week opens right there in the panel:
+
+- **Pick a day** from the row of seven. Each one shows its off time, or "on"
+  if the computer stays on that day.
+- **Switch it on or off** for that day, and set **Off at** and **On at** with
+  the − and + buttons (or the mouse wheel), a quarter of an hour at a time.
+- **Same every day** copies the day you're on to the whole week.
+- **Save** asks for your password and starts the schedule. Nothing changes
+  until you save.
+
+With the keyboard: move to the days and use left and right to pick one,
+`Enter` to switch it on or off, and left and right on a time to change it.
+
+An off time between midnight and 6 in the morning counts as the end of the
+day before: Friday at 00:30 means half past midnight after Friday evening.
+The line under the day's name always says the real days.
+
+When an off time comes, OmaPlex first checks that nobody is in the middle of
+something. If someone is watching, or Plex or the drives are busy with a long
+job, it waits and looks again every 5 minutes, and the panel says so. If
+things are still busy when the on time arrives, that night is skipped. A film
+left on pause doesn't keep the computer on.
+
+The panel shows the next switch-off and switch-on, and tells you if the
+computer didn't come back by itself last time.
+
+**If your drive is encrypted.** Omarchy normally asks for your drive's
+password every time the computer starts. A computer that switches itself on
+at 8 in the morning would then sit waiting for it, with Plex not running.
+OmaPlex notices this and shows **Turn on Passwordless Login**, which opens
+Omarchy's own set-up for it (Omarchy 4.6 or newer; also in the Omarchy menu
+under Setup, Security). Choose **Always**. Omarchy explains what you give up:
+anyone who can get at the computer can start it without your password.
+
+**Test it first.** Computers switch themselves on with an alarm in their
+clock, and not every computer does it properly. Choose **Test and fixes**,
+then **Test that this computer switches itself back on**: it switches off and
+should come back 5 minutes later. Open **Test and fixes** again afterwards to
+see whether it passed.
+If it didn't:
+
+- look in the computer's BIOS set-up for a "wake on clock" (RTC) setting and
+  turn it on, and turn "ErP" off if there is one
+- try **Another way of waking**, which sets the alarm differently, restart,
+  and run the test again
+
+**Recover if switching off gets stuck.** Some computers occasionally freeze
+in the very last step of switching off: still powered, never off, so they
+never come back on. With this on, a computer stuck like that restarts itself
+after about 10 minutes. Run the test once more afterwards.
+
+Those last two change how the computer starts up, so they take effect after a
+restart. To stop the schedule, switch every day off and save. **Remove Plex**
+removes every part of it.
 
 ## Adding a media drive
 
@@ -187,7 +252,8 @@ further it asks whether to:
 - **stop opening your media drives automatically**
 
 If Plex's artwork was on a media drive, deleting Plex's settings deletes the
-`Plex Artwork` folder there too. The drive-sleep service is removed as well.
+`Plex Artwork` folder there too. The drive-sleep service and the
+power schedule are removed as well.
 
 Your media files are never touched.
 
