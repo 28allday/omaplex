@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // OmaPlex: a Plex Media Server control panel hanging off its bar icon.
@@ -19,12 +20,12 @@ Panel {
   property bool cursorActive: false
   property string cursorKey: ""
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property bool streaming: plex.sessions.length > 0
-  readonly property color barIconColor: !plex.active ? Qt.darker(barForeground, 1.55) : (streaming ? Color.accent : barForeground)
+  readonly property color barIconColor: !plex.active ? Qt.darker(barForeground, 1.55) : (streaming ? Commons.Color.accent : barForeground)
   readonly property bool showConnect: plex.running && plex.reachable && plex.claimed && !plex.connected
   readonly property bool showClaim: plex.running && plex.reachable && !plex.claimed
 
@@ -821,10 +822,10 @@ Panel {
     implicitHeight: chipCol.implicitHeight + Style.space(10)
     radius: Style.cornerRadius
     color: entry.enabled
-      ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, hot ? 0.38 : 0.26)
+      ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, hot ? 0.38 : 0.26)
       : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, hot ? 0.12 : 0.05)
     border.width: picked ? 2 : 1
-    border.color: picked ? Color.accent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
+    border.color: picked ? Commons.Color.accent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
 
     Column {
       id: chipCol
@@ -1085,7 +1086,7 @@ Panel {
             width: parent.width * Math.max(0, Math.min(1, srow.session ? Number(srow.session.progress || 0) : 0))
             height: parent.height
             radius: parent.radius
-            color: Color.accent
+            color: Commons.Color.accent
           }
         }
       }
