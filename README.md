@@ -8,7 +8,7 @@ watching what, look for new films and shows, and add the drives your media
 lives on, all without opening a terminal or typing a command.
 
 <p align="center">
-  <img src="screenshots/panel.png" alt="The OmaPlex panel: Plex running, two streams playing, and four libraries" width="440">
+  <img src="screenshots/panel.png" alt="The OmaPlex panel: Plex running, two streams playing, a power schedule, and four libraries" width="440">
 </p>
 
 ## What you get
@@ -129,6 +129,10 @@ turns it off and puts your previous power profile back, and so does
 A server nobody uses overnight doesn't need to be on overnight. Choose
 **Power schedule** in the panel to have the computer switch itself off and
 back on by the clock.
+
+<p align="center">
+  <img src="screenshots/schedule.png" alt="The Power schedule editor: a row of days, with an off time and an on time for the chosen day" width="440">
+</p>
 
 The week opens right there in the panel:
 
